@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nightwatch — Vempire Status</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="glow glow-one"></div>
+  <div class="glow glow-two"></div>
+  <header class="hero">
+    <div>
+      <p class="eyebrow">VEMPIRE SYSTEMS</p>
+      <h1>Nightwatch</h1>
+      <p class="subtitle">A dark full-stack uptime monitor with recorded health checks, incident tracking, and bot-ready alerts.</p>
+    </div>
+    <div class="hero-actions">
+      <button id="seed-demo" class="button secondary" type="button">Load demo data</button>
+      <button id="refresh" class="button" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="summary-grid" aria-label="Status summary">
+      <article class="summary-card">
+        <span>Monitors</span>
+        <strong id="summary-monitors">0</strong>
+      </article>
+      <article class="summary-card">
+        <span>Operational</span>
+        <strong id="summary-up">0</strong>
+      </article>
+      <article class="summary-card">
+        <span>Open incidents</span>
+        <strong id="summary-incidents">0</strong>
+      </article>
+      <article class="summary-card">
+        <span>Average uptime</span>
+        <strong id="summary-uptime">—</strong>
+      </article>
+    </section>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div>
+          <h2>Services</h2>
+          <p>Recent checks are shown as a 30-bar uptime trail.</p>
+        </div>
+        <span id="last-updated" class="muted"></span>
+      </div>
+      <div id="monitors" class="monitor-grid"></div>
+      <p id="empty-state" class="empty" hidden>No monitors yet. Load the demo data or register your first service.</p>
+    </section>
+
+    <section class="two-column">
+      <form id="monitor-form" class="panel form-panel">
+        <h2>Register monitor</h2>
+        <label>
+          Name
+          <input name="name" required placeholder="Portfolio">
+        </label>
+        <label>
+          URL
+          <input name="url" required type="url" placeholder="https://example.com">
+        </label>
+        <div class="form-row">
+          <label>
+            Interval (seconds)
+            <input name="interval_seconds" required type="number" min="10" value="60">
+          </label>
+          <label>
+            Failure threshold
+            <input name="failure_threshold" required type="number" min="1" value="3">
+          </label>
+        </div>
+        <button class="button" type="submit">Add monitor</button>
+        <p id="form-message" class="muted" role="status"></p>
+      </form>
+
+      <section class="panel">
+        <h2>Incidents</h2>
+        <div id="incidents" class="incident-list"></div>
+        <p id="incident-empty" class="empty" hidden>No incidents recorded.</p>
+      </section>
+    </section>
+  </main>
+
+  <footer>
+    <span>Nightwatch by Lavish Gangwar</span>
+    <span>Offline demo data is synthetic.</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
