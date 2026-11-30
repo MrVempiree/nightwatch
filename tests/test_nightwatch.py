@@ -1,9 +1,14 @@
+import json
+import socket
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from nightwatch.alerts import format_discord_alert, format_telegram_alert
-from nightwatch.app import NightwatchApp
+from nightwatch.app import NightwatchApp, make_handler
 from nightwatch.checks import (
     consecutive_failures,
     detect_incident_transition,
@@ -11,6 +16,8 @@ from nightwatch.checks import (
     uptime_percent,
 )
 from nightwatch.db import Database
+from nightwatch.probe import ProbeResult, probe_url
+from nightwatch.scheduler import ProbeScheduler
 
 
 class DatabaseTests(unittest.TestCase):
@@ -66,7 +73,8 @@ class CheckLogicTests(unittest.TestCase):
     def test_uptime_percent_from_records(self):
         checks = [{"ok": True}, {"ok": False}, {"ok": True}, {"ok": True}]
         self.assertEqual(uptime_percent(checks), 75.0)
-        self.assertEqual(uptime_percent([]), 100.0)
+        # No checks means unknown uptime, not 100%.
+        self.assertIsNone(uptime_percent([]))
 
     def test_consecutive_failures(self):
         checks = [{"ok": False}, {"ok": False}, {"ok": True}, {"ok": False}]
@@ -169,3 +177,226 @@ class AppTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _LocalTargetHandler(BaseHTTPRequestHandler):
+    """Tiny real HTTP server used as a probe target (200 and 500 routes)."""
+
+    def do_GET(self):  # noqa: N802
+        if self.path == "/ok":
+            body = b"ok"
+            self.send_response(200)
+        elif self.path == "/error":
+            body = b"broken"
+            self.send_response(500)
+        else:
+            body = b"not found"
+            self.send_response(404)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        from http.server import ThreadingHTTPServer
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalTargetHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.app = NightwatchApp(Database(Path(self.tempdir.name) / "probe.db"))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.db.close()
+        self.tempdir.cleanup()
+
+    def _url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def test_probe_records_real_200_result(self):
+        monitor = self.app.create_monitor(
+            {"name": "Local OK", "url": self._url("/ok"), "interval_seconds": 60, "failure_threshold": 2}
+        )
+        result = self.app.probe_and_record(monitor["id"])
+        check = result["check"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["status_code"], 200)
+        self.assertIsNotNone(check["latency_ms"])
+        self.assertGreaterEqual(check["latency_ms"], 0)
+        self.assertEqual(result["monitor"]["uptime_percent"], 100.0)
+        self.assertEqual(result["monitor"]["state"], "up")
+
+    def test_probe_records_real_500_as_down(self):
+        monitor = self.app.create_monitor(
+            {"name": "Local 500", "url": self._url("/error"), "interval_seconds": 60, "failure_threshold": 1}
+        )
+        result = self.app.probe_and_record(monitor["id"])
+        check = result["check"]
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["status_code"], 500)
+        self.assertEqual(result["event"], "incident_started")
+        self.assertEqual(result["monitor"]["state"], "down")
+
+    def test_probe_records_unreachable_target_as_down(self):
+        # A port nothing listens on: connection refused, no status code.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        monitor = self.app.create_monitor(
+            {"name": "Nowhere", "url": f"http://127.0.0.1:{closed_port}/", "interval_seconds": 60, "failure_threshold": 1}
+        )
+        result = self.app.probe_and_record(monitor["id"])
+        check = result["check"]
+        self.assertFalse(check["ok"])
+        self.assertIsNone(check["status_code"])
+        self.assertIsNotNone(check["error"])
+        self.assertEqual(result["monitor"]["state"], "down")
+
+    def test_uptime_is_unknown_with_zero_checks(self):
+        monitor = self.app.create_monitor(
+            {"name": "Never probed", "url": self._url("/ok"), "interval_seconds": 60, "failure_threshold": 2}
+        )
+        status = self.app.monitor_status(monitor["id"])
+        self.assertIsNone(status["uptime_percent"])
+        self.assertEqual(status["state"], "unknown")
+
+    def test_probe_url_function_against_real_server(self):
+        ok = probe_url(self._url("/ok"), timeout=5.0)
+        self.assertTrue(ok.ok)
+        self.assertEqual(ok.status_code, 200)
+        self.assertGreaterEqual(ok.latency_ms, 0)
+        bad = probe_url(self._url("/error"), timeout=5.0)
+        self.assertFalse(bad.ok)
+        self.assertEqual(bad.status_code, 500)
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.app = NightwatchApp(Database(Path(self.tempdir.name) / "sched.db"))
+
+    def tearDown(self):
+        self.app.db.close()
+        self.tempdir.cleanup()
+
+    def _fake_probe(self, url, timeout=10.0):
+        return ProbeResult(
+            url=url,
+            status_code=200,
+            latency_ms=12.0,
+            ok=True,
+            error=None,
+            checked_at="2026-01-01T00:00:00Z",
+        )
+
+    def test_probe_all_once_records_a_check_per_monitor(self):
+        self.app.create_monitor({"name": "A", "url": "https://example.com/a", "interval_seconds": 60, "failure_threshold": 2})
+        self.app.create_monitor({"name": "B", "url": "https://example.com/b", "interval_seconds": 60, "failure_threshold": 2})
+        scheduler = ProbeScheduler(self.app, probe_fn=self._fake_probe)
+        results = scheduler.probe_all_once()
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r["check"]["ok"] for r in results))
+        self.assertEqual(self.app.db.uptime_percent(1), 100.0)
+
+    def test_probe_due_respects_interval(self):
+        monitor = self.app.create_monitor(
+            {"name": "A", "url": "https://example.com/a", "interval_seconds": 60, "failure_threshold": 2}
+        )
+        scheduler = ProbeScheduler(self.app, probe_fn=self._fake_probe)
+        self.assertEqual(len(scheduler.probe_due(now=1000.0)), 1)
+        # 30 s later: not due yet.
+        self.assertEqual(len(scheduler.probe_due(now=1030.0)), 0)
+        # 60 s after the first probe: due again.
+        self.assertEqual(len(scheduler.probe_due(now=1060.0)), 1)
+        self.assertEqual(len(self.app.db.list_checks(monitor["id"])), 2)
+
+    def test_scheduler_thread_starts_and_stops(self):
+        self.app.create_monitor({"name": "A", "url": "https://example.com/a", "interval_seconds": 10, "failure_threshold": 2})
+        scheduler = ProbeScheduler(self.app, probe_fn=self._fake_probe, poll_seconds=0.05)
+        scheduler.start()
+        self.assertTrue(scheduler.running)
+        time.sleep(0.3)
+        scheduler.stop()
+        self.assertFalse(scheduler.running)
+        self.assertGreaterEqual(len(self.app.db.list_checks(1)), 1)
+
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        from http.server import ThreadingHTTPServer
+
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.app = NightwatchApp(Database(Path(self.tempdir.name) / "auth.db"))
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(self.app, auth_token="secret-token")
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.db.close()
+        self.tempdir.cleanup()
+
+    def _request(self, method, path, body=None, token=None):
+        import urllib.error
+        import urllib.request
+
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method
+        )
+        request.add_header("Content-Type", "application/json")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_write_without_token_is_401(self):
+        status, _ = self._request(
+            "POST", "/api/monitors",
+            {"name": "Nope", "url": "https://example.com", "interval_seconds": 60, "failure_threshold": 2},
+        )
+        self.assertEqual(status, 401)
+
+    def test_write_with_wrong_token_is_401(self):
+        status, _ = self._request(
+            "POST", "/api/monitors",
+            {"name": "Nope", "url": "https://example.com", "interval_seconds": 60, "failure_threshold": 2},
+            token="wrong",
+        )
+        self.assertEqual(status, 401)
+
+    def test_write_with_token_succeeds_and_reads_stay_open(self):
+        status, payload = self._request(
+            "POST", "/api/monitors",
+            {"name": "OK", "url": "https://example.com", "interval_seconds": 60, "failure_threshold": 2},
+            token="secret-token",
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["monitor"]["name"], "OK")
+        status, _ = self._request("GET", "/api/monitors")
+        self.assertEqual(status, 200)
+
+    def test_telegram_alert_escapes_monitor_html(self):
+        payload = format_telegram_alert(
+            "incident_started",
+            {"name": "<b>evil</b>", "url": "https://example.com/?a=1&b=2"},
+            {"status_code": 500, "reason": "unexpected HTTP status 500"},
+        )
+        self.assertNotIn("<b>evil</b>", payload["text"])
+        self.assertIn("&lt;b&gt;evil&lt;/b&gt;", payload["text"])

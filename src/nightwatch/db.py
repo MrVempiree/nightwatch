@@ -178,7 +178,7 @@ class Database:
             check["ok"] = bool(check["ok"])
         return checks
 
-    def uptime_percent(self, monitor_id: int) -> float:
+    def uptime_percent(self, monitor_id: int) -> float | None:
         row = self.connection.execute(
             """
             SELECT COUNT(*) AS total,
@@ -190,7 +190,8 @@ class Database:
         ).fetchone()
         total = int(row["total"])
         if total == 0:
-            return 100.0
+            # No checks yet: uptime is unknown, not 100%.
+            return None
         return round((int(row["successful"]) / total) * 100, 2)
 
     def average_latency_ms(self, monitor_id: int) -> float | None:

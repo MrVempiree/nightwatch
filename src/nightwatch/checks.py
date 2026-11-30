@@ -37,12 +37,17 @@ def _is_ok(check: Any) -> bool:
     return bool(getattr(check, "ok"))
 
 
-def uptime_percent(checks: Iterable[Any]) -> float:
-    """Calculate uptime from an iterable of recorded checks."""
+def uptime_percent(checks: Iterable[Any]) -> float | None:
+    """Calculate uptime from an iterable of recorded checks.
+
+    Returns ``None`` when there are no checks: a monitor with no data has
+    unknown uptime, not 100% — claiming perfection with zero evidence was
+    the old behaviour and it was wrong.
+    """
 
     values = [_is_ok(check) for check in checks]
     if not values:
-        return 100.0
+        return None
     return round((sum(values) / len(values)) * 100, 2)
 
 

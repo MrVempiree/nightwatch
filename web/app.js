@@ -46,7 +46,7 @@ function renderMonitors(monitors) {
         <span class="badge ${escapeHtml(monitor.state)}">${escapeHtml(monitor.state)}</span>
       </div>
       <div class="metrics">
-        <div><span>Uptime</span><strong>${Number(monitor.uptime_percent).toFixed(2)}%</strong></div>
+        <div><span>Uptime</span><strong>${monitor.uptime_percent === null || monitor.uptime_percent === undefined ? '—' : Number(monitor.uptime_percent).toFixed(2) + '%'}</strong></div>
         <div><span>Avg latency</span><strong>${formatLatency(monitor.average_latency_ms)}</strong></div>
         <div><span>Interval</span><strong>${monitor.interval_seconds}s</strong></div>
       </div>
@@ -71,8 +71,9 @@ function renderSummary(monitors, incidents) {
   document.querySelector('#summary-monitors').textContent = monitors.length;
   document.querySelector('#summary-up').textContent = monitors.filter((monitor) => monitor.state === 'up').length;
   document.querySelector('#summary-incidents').textContent = incidents.filter((incident) => !incident.ended_at).length;
-  const average = monitors.length
-    ? monitors.reduce((total, monitor) => total + Number(monitor.uptime_percent), 0) / monitors.length
+  const withUptime = monitors.filter((monitor) => monitor.uptime_percent !== null && monitor.uptime_percent !== undefined);
+  const average = withUptime.length
+    ? withUptime.reduce((total, monitor) => total + Number(monitor.uptime_percent), 0) / withUptime.length
     : null;
   document.querySelector('#summary-uptime').textContent = average === null ? '—' : `${average.toFixed(2)}%`;
 }

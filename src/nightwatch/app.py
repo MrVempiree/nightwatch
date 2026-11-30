@@ -5,17 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .alerts import format_discord_alert, format_telegram_alert
 from .checks import current_state, detect_incident_transition, evaluate_recorded_result
 from .db import Database, utc_now
+from .probe import ProbeResult, probe_url
+from .scheduler import ProbeScheduler
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 
@@ -125,6 +128,41 @@ class NightwatchApp:
             "monitor": self.monitor_status(monitor_id),
         }
 
+    def probe_and_record(
+        self,
+        monitor_id: int,
+        probe_fn: Callable[..., ProbeResult] | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Probe a monitor's URL for real and record the result.
+
+        ``probe_fn`` is injectable for tests (defaults to :func:`probe_url`).
+        The recorded check flows through the same incident pipeline as a
+        manually submitted check, so a real outage opens a real incident.
+        """
+
+        monitor = self.db.get_monitor(monitor_id)
+        if monitor is None:
+            raise LookupError("monitor not found")
+        probe = (probe_fn or probe_url)(str(monitor["url"]), timeout=timeout)
+        return self.record_check(
+            monitor_id,
+            {
+                "status_code": probe.status_code,
+                "latency_ms": probe.latency_ms,
+                "error": probe.error,
+                "checked_at": probe.checked_at,
+            },
+        )
+
+    def probe_all(self, probe_fn: Callable[..., ProbeResult] | None = None) -> list[dict[str, Any]]:
+        """Probe every monitor once and record each result."""
+
+        return [
+            self.probe_and_record(int(monitor["id"]), probe_fn=probe_fn)
+            for monitor in self.db.list_monitors()
+        ]
+
     def monitor_status(self, monitor_id: int) -> dict[str, Any] | None:
         monitor = self.db.get_monitor(monitor_id)
         if monitor is None:
@@ -216,12 +254,27 @@ def _read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     return payload
 
 
-def make_handler(app: NightwatchApp) -> type[BaseHTTPRequestHandler]:
+def make_handler(app: NightwatchApp, auth_token: str | None = None) -> type[BaseHTTPRequestHandler]:
+    """Build the request handler.
+
+    When ``auth_token`` is set, every write endpoint (POST/DELETE) requires
+    ``Authorization: Bearer <token>`` and answers 401 without it. Reads stay
+    open: the status page is meant to be viewable. When no token is set the
+    API is unauthenticated — the README says so plainly, and the server
+    still binds to 127.0.0.1 by default.
+    """
+
     class NightwatchHandler(BaseHTTPRequestHandler):
         server_version = "Nightwatch/0.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _authorized(self) -> bool:
+            if not auth_token:
+                return True
+            header = self.headers.get("Authorization") or ""
+            return header == f"Bearer {auth_token}"
 
         def do_GET(self) -> None:
             path = urlparse(self.path).path
@@ -255,6 +308,9 @@ def make_handler(app: NightwatchApp) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+            if not self._authorized():
+                _json_response(self, HTTPStatus.UNAUTHORIZED, {"error": "a valid Bearer token is required"})
+                return
             try:
                 payload = _read_json(self)
                 if path == "/api/monitors":
@@ -262,6 +318,11 @@ def make_handler(app: NightwatchApp) -> type[BaseHTTPRequestHandler]:
                     _json_response(self, HTTPStatus.CREATED, {"monitor": app.monitor_status(int(monitor["id"]))})
                 elif path == "/api/demo/seed":
                     _json_response(self, HTTPStatus.OK, app.seed_demo())
+                elif path == "/api/probe/run":
+                    _json_response(self, HTTPStatus.OK, {"results": app.probe_all()})
+                elif match := re.fullmatch(r"/api/monitors/(\d+)/probe", path):
+                    result = app.probe_and_record(int(match.group(1)))
+                    _json_response(self, HTTPStatus.CREATED, result)
                 elif match := re.fullmatch(r"/api/monitors/(\d+)/checks", path):
                     result = app.record_check(int(match.group(1)), payload)
                     _json_response(self, HTTPStatus.CREATED, result)
@@ -276,6 +337,9 @@ def make_handler(app: NightwatchApp) -> type[BaseHTTPRequestHandler]:
 
         def do_DELETE(self) -> None:
             path = urlparse(self.path).path
+            if not self._authorized():
+                _json_response(self, HTTPStatus.UNAUTHORIZED, {"error": "a valid Bearer token is required"})
+                return
             match = re.fullmatch(r"/api/monitors/(\d+)", path)
             if not match:
                 _json_response(self, HTTPStatus.NOT_FOUND, {"error": "route not found"})
@@ -312,18 +376,54 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--db", default="nightwatch.db")
     parser.add_argument("--demo", action="store_true", help="seed synthetic demo data on startup")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="run the background scheduler: probe each monitor on its interval",
+    )
+    parser.add_argument(
+        "--probe-once",
+        action="store_true",
+        help="probe every monitor once, print the results, then exit",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="bearer token required for API writes (or set NIGHTWATCH_TOKEN)",
+    )
     args = parser.parse_args()
 
+    auth_token = args.token or os.environ.get("NIGHTWATCH_TOKEN") or None
     app = NightwatchApp(Database(args.db))
     if args.demo:
         app.seed_demo()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    if args.probe_once:
+        for result in app.probe_all():
+            check = result["check"]
+            print(
+                f"{check['status_code'] if check['status_code'] is not None else 'no-status'} "
+                f"{check['latency_ms']} ms ok={check['ok']} "
+                f"{result['monitor']['name']}"
+            )
+        app.db.close()
+        return
+    scheduler = ProbeScheduler(app) if args.probe else None
+    if scheduler is not None:
+        scheduler.start()
+        print("Nightwatch scheduler started: probing monitors on their intervals")
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(app, auth_token))
     print(f"Nightwatch running at http://{args.host}:{args.port}")
+    if auth_token:
+        print("API writes require a Bearer token")
+    else:
+        print("Warning: no --token / NIGHTWATCH_TOKEN set — API writes are unauthenticated")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if scheduler is not None:
+            scheduler.stop()
         server.server_close()
         app.db.close()
 

@@ -6,7 +6,14 @@ tokens, or call messaging APIs.
 
 from __future__ import annotations
 
+import html
 from typing import Any
+
+
+def _escape(value: Any) -> str:
+    # Telegram payloads use parse_mode HTML, so monitor-controlled text must
+    # be escaped or a monitor named "<b>..." would render as formatting.
+    return html.escape(str(value), quote=False)
 
 
 def _event_title(event: str) -> str:
@@ -25,19 +32,19 @@ def _message_text(event: str, monitor: dict[str, Any], details: dict[str, Any] |
     details = details or {}
     lines = [
         f"{_event_icon(event)} {_event_title(event)}",
-        f"Monitor: {monitor.get('name', 'Unnamed monitor')}",
-        f"URL: {monitor.get('url', '')}",
+        f"Monitor: {_escape(monitor.get('name', 'Unnamed monitor'))}",
+        f"URL: {_escape(monitor.get('url', ''))}",
     ]
     if details.get("checked_at"):
-        lines.append(f"Checked at: {details['checked_at']}")
+        lines.append(f"Checked at: {_escape(details['checked_at'])}")
     if details.get("status_code") is not None:
-        lines.append(f"Status: {details['status_code']}")
+        lines.append(f"Status: {_escape(details['status_code'])}")
     if details.get("latency_ms") is not None:
         lines.append(f"Latency: {float(details['latency_ms']):.0f} ms")
     if details.get("uptime_percent") is not None:
         lines.append(f"Uptime: {float(details['uptime_percent']):.2f}%")
     if details.get("reason"):
-        lines.append(f"Reason: {details['reason']}")
+        lines.append(f"Reason: {_escape(details['reason'])}")
     return "\n".join(lines)
 
 
