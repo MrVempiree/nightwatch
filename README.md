@@ -13,7 +13,7 @@ Nightwatch is the full-stack evolution of a browser-only status dashboard: a Pyt
 - Calculate uptime percentage and average latency from stored checks. A monitor with no checks yet shows **unknown** uptime — never 100%.
 - Detect incidents after consecutive failures and record recovery events.
 - Format incident and recovery alerts as Telegram-style and Discord-style payloads.
-- **API auth** — set `NIGHTWATCH_TOKEN` (or `--token`) and every write endpoint requires `Authorization: Bearer <token>`. Without a token the API is unauthenticated; the server still binds to 127.0.0.1 by default.
+- **API auth** — set `NIGHTWATCH_TOKEN` (or `--token`) and every write endpoint requires `Authorization: Bearer <token>`, compared in constant time (`hmac.compare_digest`). Without a token the API is unauthenticated; the server still binds to 127.0.0.1 by default.
 - Serve a responsive dark status page with 30-check uptime bars.
 - Seed deterministic synthetic demo history for immediate offline use.
 - Run with Python's standard library only — no package installation required for the app itself.

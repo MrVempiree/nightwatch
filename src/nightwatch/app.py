@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import mimetypes
 import os
@@ -274,7 +275,9 @@ def make_handler(app: NightwatchApp, auth_token: str | None = None) -> type[Base
             if not auth_token:
                 return True
             header = self.headers.get("Authorization") or ""
-            return header == f"Bearer {auth_token}"
+            # Constant-time compare: a plain == leaks the token prefix
+            # length through timing. (nightnotes already does this.)
+            return hmac.compare_digest(header, f"Bearer {auth_token}")
 
         def do_GET(self) -> None:
             path = urlparse(self.path).path

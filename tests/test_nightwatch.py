@@ -381,6 +381,23 @@ class AuthTests(unittest.TestCase):
         )
         self.assertEqual(status, 401)
 
+    def test_write_with_nearly_right_token_is_401(self):
+        # Regression: the token is compared in constant time
+        # (hmac.compare_digest), not with == — a token that matches except
+        # for its last character must still be rejected outright.
+        status, _ = self._request(
+            "POST", "/api/monitors",
+            {"name": "Nope", "url": "https://example.com", "interval_seconds": 60, "failure_threshold": 2},
+            token="secret-tokex",
+        )
+        self.assertEqual(status, 401)
+        status, _ = self._request(
+            "POST", "/api/monitors",
+            {"name": "Nope", "url": "https://example.com", "interval_seconds": 60, "failure_threshold": 2},
+            token="secret-token-extra",
+        )
+        self.assertEqual(status, 401)
+
     def test_write_with_token_succeeds_and_reads_stay_open(self):
         status, payload = self._request(
             "POST", "/api/monitors",
